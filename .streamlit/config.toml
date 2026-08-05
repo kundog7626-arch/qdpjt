@@ -1,0 +1,15 @@
+[theme]
+base = "dark"
+primaryColor = "#44DDC4"
+backgroundColor = "#07111F"
+secondaryBackgroundColor = "#101E31"
+textColor = "#EEF6FF"
+borderColor = "#253A54"
+showWidgetBorder = true
+baseRadius = "large"
+buttonRadius = "medium"
+font = "Inter, Pretendard, Noto Sans KR, sans-serif"
+
+[server]
+maxUploadSize = 100
+

@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+__pycache__/
+*.pyc
+data/
+tmp/
+.pytest_cache/
+dummydata/
+API_X52_X56_X70_강종_설명자료.pdf
+*.xlsx

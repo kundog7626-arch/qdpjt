@@ -1,0 +1,101 @@
+import json
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+
+from utils.db import connect, execute, rows
+from utils.excel_parser import parse_spec_codes
+
+
+def flatten_json(data, parent_key=""):
+    """Convert nested JSON into readable dotted Key / Value rows."""
+    flattened = []
+    if isinstance(data, dict):
+        for key, value in data.items():
+            path = f"{parent_key}.{key}" if parent_key else str(key)
+            flattened.extend(flatten_json(value, path))
+    elif isinstance(data, list):
+        for index, value in enumerate(data):
+            path = f"{parent_key}[{index}]"
+            flattened.extend(flatten_json(value, path))
+    else:
+        flattened.append({"Key": parent_key or "(root)", "Value": data})
+    return flattened
+
+
+with st.container(horizontal=True, vertical_alignment="center"):
+    st.header("규격약호")
+    with st.popover("엑셀 가져오기", icon=":material/upload:"):
+        upload = st.file_uploader("규격약호.xlsx", type=["xlsx"], key="code_upload")
+        if upload and st.button("DB에 병합", type="primary"):
+            try:
+                df = parse_spec_codes(upload)
+                now = datetime.now().isoformat(timespec="seconds")
+                with connect() as con:
+                    con.executemany("""INSERT INTO spec_codes(product_type,inspection_name,code,standard_name,agency,updated_at)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(product_type,inspection_name,code) DO UPDATE SET
+                        standard_name=excluded.standard_name,agency=excluded.agency,updated_at=excluded.updated_at""",
+                        [(*r, now) for r in df.itertuples(index=False, name=None)])
+                st.success(f"{len(df):,}건을 병합했습니다.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+query = st.text_input("검색", placeholder="규격약호, 규격명, 기관 검색", icon=":material/search:")
+agency = st.pills("규격기관", ["전체"] + [r["agency"] for r in rows("SELECT DISTINCT agency FROM spec_codes WHERE agency<>'' ORDER BY agency")], default="전체")
+data = rows("SELECT sc.*,s.standard_no,s.revision FROM spec_codes sc LEFT JOIN standards s ON s.id=sc.standard_id ORDER BY sc.code")
+filtered = [r for r in data if (agency == "전체" or r["agency"] == agency) and
+            (not query or query.lower() in (r["code"] + r["standard_name"] + r["agency"]).lower())]
+st.caption(f"{len(filtered):,} / {len(data):,}건")
+view = pd.DataFrame(filtered)[["product_type", "inspection_name", "code", "standard_name", "agency", "standard_no", "revision", "review_status"]] if filtered else pd.DataFrame()
+if not view.empty:
+    view.columns = ["품종", "점검품명", "규격약호", "규격명", "기관", "연결 국가규격", "개정", "검토상태"]
+    event = st.dataframe(view, hide_index=True, on_select="rerun", selection_mode="single-row", key="codes_table")
+    if event.selection.rows:
+        item = filtered[event.selection.rows[0]]
+        @st.dialog(f"규격약호 {item['code']}", width="large")
+        def edit_dialog():
+            raw_properties = item["properties_json"] or "{}"
+            try:
+                property_data = json.loads(raw_properties)
+                property_rows = flatten_json(property_data)
+            except json.JSONDecodeError:
+                property_rows = [{"Key": "JSON 오류", "Value": "저장된 JSON 형식을 확인해주세요."}]
+            with st.form(f"edit_code_{item['id']}"):
+                c1, c2 = st.columns(2)
+                product = c1.text_input("품종", item["product_type"])
+                inspection = c2.text_input("점검품명", item["inspection_name"])
+                code = c1.text_input("규격약호", item["code"])
+                agency_v = c2.text_input("규격기관", item["agency"])
+                name = st.text_input("규격명", item["standard_name"])
+                json_col, table_col = st.columns(2)
+                with json_col:
+                    props = st.text_area("요구특성 JSON", raw_properties, height=360)
+                with table_col:
+                    st.markdown("**JSON Key / Value**")
+                    if property_rows:
+                        st.dataframe(
+                            pd.DataFrame(property_rows),
+                            hide_index=True,
+                            height=360,
+                            column_config={
+                                "Key": st.column_config.TextColumn("Key", width="large"),
+                                "Value": st.column_config.TextColumn("Value", width="medium"),
+                            },
+                        )
+                    else:
+                        st.caption("표시할 JSON 값이 없습니다.")
+                    st.caption("현재 저장된 JSON을 펼쳐서 표시합니다.")
+                if st.form_submit_button("변경사항 저장", type="primary", icon=":material/save:"):
+                    try:
+                        json.loads(props)
+                        execute("UPDATE spec_codes SET product_type=?,inspection_name=?,code=?,standard_name=?,agency=?,properties_json=?,updated_at=? WHERE id=?",
+                                (product, inspection, code, name, agency_v, props, datetime.now().isoformat(timespec="seconds"), item["id"]))
+                        st.success("저장했습니다.")
+                        st.rerun()
+                    except json.JSONDecodeError:
+                        st.error("요구특성은 올바른 JSON이어야 합니다.")
+        edit_dialog()
+else:
+    st.info("검색 결과가 없습니다.")
