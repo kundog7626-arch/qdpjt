@@ -1,4 +1,5 @@
 import json
+import hashlib
 from datetime import datetime
 
 import pandas as pd
@@ -6,6 +7,7 @@ import streamlit as st
 
 from utils.db import execute, rows
 from utils.excel_parser import flatten_requirements, parse_design_workbook
+from utils.llm_term_mapping import resolve_llm_equivalences
 from utils.validation import compare_requirements
 
 st.header("설계검증")
@@ -44,7 +46,23 @@ if uploaded:
             except json.JSONDecodeError:
                 st.error("기준 JSON 형식이 올바르지 않습니다.")
         if reference:
-            result = compare_requirements(design, reference, term_rows=term_rows)
+            term_version = max((row.get("updated_at", "") for row in term_rows), default="")
+            signature_source = json.dumps(
+                [sorted(design), sorted(reference), term_version], ensure_ascii=False
+            )
+            llm_state_key = f"llm_term_matches_{hashlib.sha256(signature_source.encode('utf-8')).hexdigest()[:20]}"
+            if llm_state_key not in st.session_state:
+                with st.spinner("용어사전에 없는 항목을 LLM이 보수적으로 검증하고 있습니다..."):
+                    st.session_state[llm_state_key] = resolve_llm_equivalences(design, reference, term_rows)
+            llm_resolution = st.session_state[llm_state_key]
+            if llm_resolution.get("warning"):
+                st.warning(llm_resolution["warning"])
+            result = compare_requirements(
+                design,
+                reference,
+                term_rows=term_rows,
+                term_equivalences=llm_resolution.get("equivalences", {}),
+            )
             frame = pd.DataFrame(result)
             failures = int((frame["결과"] == "불일치").sum())
             missing = int((frame["결과"].isin(["누락", "확인필요"])).sum())
@@ -54,8 +72,24 @@ if uploaded:
                 st.metric("일치", int((frame["결과"] == "일치").sum()), border=True)
                 st.metric("불일치", failures, border=True)
                 st.metric("확인필요", missing, border=True)
-            display_frame = frame.drop(columns=["항목", "결과", "용어 매칭"], errors="ignore")
+            display_frame = frame.drop(columns=["항목", "결과", "용어 매칭", "매칭 방식"], errors="ignore")
             st.dataframe(display_frame, hide_index=True)
+            if llm_resolution.get("matches"):
+                with st.expander("LLM이 명확한 동일 용어로 확인한 항목"):
+                    llm_frame = pd.DataFrame(llm_resolution["matches"])[[
+                        "design_key", "reference_key", "canonical_term", "confidence", "reason"
+                    ]].rename(columns={
+                        "design_key": "설계 항목",
+                        "reference_key": "규격약호 항목",
+                        "canonical_term": "확인 용어",
+                        "confidence": "확신도",
+                        "reason": "동일 근거",
+                    })
+                    st.dataframe(
+                        llm_frame,
+                        hide_index=True,
+                        column_config={"확신도": st.column_config.NumberColumn(format="%.2f")},
+                    )
             if st.button("검증 이력 저장", type="primary", icon=":material/save:"):
                 execute("INSERT INTO validation_runs(file_name,spec_code,result,details_json,created_at) VALUES(?,?,?,?,?)",
                         (uploaded.name, options[selected]["code"], verdict, json.dumps(result, ensure_ascii=False), datetime.now().isoformat(timespec="seconds")))

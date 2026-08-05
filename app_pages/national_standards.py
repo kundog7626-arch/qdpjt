@@ -96,7 +96,7 @@ def review_standard(item: dict):
 
     session_analysis = st.session_state.get(analysis_key, {})
     if uploaded:
-        cache_key = f"{item['id']}:{uploaded.name}:{uploaded.size}"
+        cache_key = f"{item['id']}:{uploaded.name}:{uploaded.size}:{_pdf_parser.PARSER_VERSION}"
     elif session_analysis.get("grades"):
         cache_key = f"session:{item['id']}:{st.session_state.get('pdf_cache_key', '')}"
     else:
@@ -172,13 +172,34 @@ def review_standard(item: dict):
     with right:
         st.markdown("**기계적 특성 / 재질 특성**")
         mechanical = pd.DataFrame([
-            {"항목": name, "요구값": value.get("raw", "")}
+            {
+                "항목": name,
+                "요구값": value.get("raw", ""),
+                "주석 해석": " / ".join(
+                    f"{note.get('marker', '')}: {note.get('meaning', '')}" for note in value.get("notes", [])
+                ),
+            }
             for name, value in grade_data.get("기계적 특성", {}).items()
         ])
         if mechanical.empty:
             st.caption("추출된 특성 값 없음")
         else:
             st.dataframe(mechanical, hide_index=True)
+
+    conditional_rows = [
+        {
+            "항목": name,
+            "적용 조건": condition.get("condition", ""),
+            "조건별 요구값": condition.get("raw", ""),
+            "보정": condition.get("adjustment", ""),
+            "각주": condition.get("footnote", ""),
+        }
+        for name, value in grade_data.get("기계적 특성", {}).items()
+        for condition in value.get("conditions", [])
+    ]
+    if conditional_rows:
+        st.markdown("**주석에 따른 조건별 요구특성**")
+        st.dataframe(pd.DataFrame(conditional_rows), hide_index=True)
 
     with st.expander("추출 근거와 원문 미리보기"):
         if grade_data.get("근거"):
@@ -200,6 +221,7 @@ def review_standard(item: dict):
         summary = pd.DataFrame([{
             "Grade": result["grade"],
             "규격약호": result["code"],
+            "품종": result.get("product_type", ""),
             "규격명": result["standard_name"],
             "기관": result["agency"],
             "판정": result["status"],
@@ -218,7 +240,10 @@ def review_standard(item: dict):
             st.markdown(f"### {detail['code']} 상세 비교")
             with st.container(horizontal=True):
                 st.badge(detail["status"], color="green" if detail["status"] == "검토완료" else "orange")
-                st.caption(f"{detail['standard_name']} · {detail['reason']}")
+                st.caption(
+                    f"품종: {detail.get('product_type') or '-'} · "
+                    f"{detail['standard_name']} · {detail['reason']}"
+                )
             if detail["details"]:
                 comparison_frame = pd.DataFrame(detail["details"]).rename(columns={
                     "설계값": "PDF 추출값",

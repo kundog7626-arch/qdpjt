@@ -19,12 +19,17 @@ def compare_value(design: dict | None, reference: dict | None) -> tuple[str, str
     return ("일치", "설계 범위가 기준 범위 내") if lower_ok and upper_ok else ("불일치", "설계 범위가 기준을 벗어남")
 
 
-def compare_requirements(design: dict, reference: dict, term_rows: list[dict] | None = None) -> list[dict]:
+def compare_requirements(
+    design: dict,
+    reference: dict,
+    term_rows: list[dict] | None = None,
+    term_equivalences: dict[str, dict] | None = None,
+) -> list[dict]:
     if term_rows:
         from utils.term_mapping import canonicalize_requirements
 
-        design_items = canonicalize_requirements(design, term_rows)
-        reference_items = canonicalize_requirements(reference, term_rows)
+        design_items = canonicalize_requirements(design, term_rows, term_equivalences)
+        reference_items = canonicalize_requirements(reference, term_rows, term_equivalences)
         keys = sorted(set(design_items) | set(reference_items))
         result = []
         for key in keys:
@@ -39,6 +44,7 @@ def compare_requirements(design: dict, reference: dict, term_rows: list[dict] | 
                 "설계 항목": design_item.get("original_key", ""),
                 "규격약호 항목": reference_item.get("original_key", ""),
                 "용어 매칭": canonical or "직접 항목명",
+                "매칭 방식": design_item.get("match_source") or reference_item.get("match_source") or "직접 항목명",
                 "설계값": (design_value or {}).get("raw", ""),
                 "기준값": (reference_value or {}).get("raw", ""),
                 "결과": status,

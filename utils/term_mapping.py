@@ -55,15 +55,34 @@ def match_term(key: str, term_rows: list[dict]) -> dict | None:
     return scored[0][1]
 
 
-def canonicalize_requirements(requirements: dict, term_rows: list[dict]) -> dict:
+def property_symbol(key: str) -> str:
+    """Return the leaf property symbol without section names or a trailing 값 label."""
+    leaf = re.split(r"[.·:/]+", str(key or ""))[-1]
+    leaf = re.sub(r"값$", "", leaf.strip(), flags=re.I)
+    tokens = re.findall(r"[A-Za-z]+\d*(?:\.\d+)?", leaf)
+    return normalize_term(tokens[0] if tokens else leaf)
+
+
+def canonicalize_requirements(
+    requirements: dict,
+    term_rows: list[dict],
+    equivalences: dict[str, dict] | None = None,
+) -> dict:
     canonical = {}
     for original_key, value in requirements.items():
+        equivalence = (equivalences or {}).get(original_key)
         match = match_term(original_key, term_rows)
-        canonical_key = f"term:{match['group_id']}" if match else f"raw:{normalize_term(original_key)}"
+        if equivalence:
+            canonical_key = f"llm:{equivalence['match_id']}"
+        elif match:
+            canonical_key = f"term:{match['group_id']}"
+        else:
+            canonical_key = f"symbol:{property_symbol(original_key)}"
         candidate = {
             "original_key": original_key,
-            "canonical_term": match.get("canonical_term", "") if match else "",
-            "group_id": match.get("group_id", "") if match else "",
+            "canonical_term": equivalence.get("canonical_term", "") if equivalence else (match.get("canonical_term", "") if match else ""),
+            "group_id": equivalence.get("match_id", "") if equivalence else (match.get("group_id", "") if match else ""),
+            "match_source": "LLM" if equivalence else ("철강용어 사전" if match else "동일 기호"),
             "value": value,
         }
         existing = canonical.get(canonical_key)

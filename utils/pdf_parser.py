@@ -13,6 +13,7 @@ except ImportError:  # The UI reports a warning and keeps the text fallback avai
 
 from utils.excel_parser import parse_range
 
+PARSER_VERSION = "2026-08-05-footnotes-v1"
 CHEMICAL = ["C", "Si", "Mn", "P", "S", "Al", "Cu", "Nb", "B", "Ni", "Cr", "Mo", "Ti", "V", "N"]
 MECHANICAL = ["YP", "Rp0.2", "Re", "TS", "Rm", "EL", "A80", "A50", "n90", "r90"]
 ALL_PROPERTIES = CHEMICAL + MECHANICAL
@@ -72,6 +73,55 @@ def _merge_property(target: dict, grade: str, category: str, name: str, value: d
     evidence = {"page": page_no, "text": " | ".join(_clean(cell) for cell in row if cell)[:500]}
     if evidence not in entry["근거"]:
         entry["근거"].append(evidence)
+
+
+def _add_note(requirement: dict, marker: str, meaning: str) -> None:
+    note = {"marker": marker, "meaning": meaning}
+    if note not in requirement.setdefault("notes", []):
+        requirement["notes"].append(note)
+
+
+def _apply_mechanical_footnotes(grades: dict, table_grades: set[str], page_text: str) -> None:
+    """Interpret requirement-changing footnotes attached to mechanical table headers."""
+    normalized = _clean(page_text).replace(",", ".")
+    normalized = re.sub(r"\bD\s+ecreased\b", "Decreased", normalized, flags=re.I)
+    has_yield_note = "If the yield point is not pronounced" in normalized and "proof strength" in normalized
+    has_elongation_note = "Decreased minimum elongation values apply for product thickness" in normalized
+    yield_meaning = (
+        "항복점이 뚜렷하지 않으면 0.2% 내력 Rp0.2에 적용하고, "
+        "항복점이 뚜렷하면 하부 항복점 ReL에 적용"
+    )
+    elongation_meaning = "제품 두께에 따라 최소 연신율을 2, 4 또는 7 단위 차감"
+    thickness_rules = [
+        ("0.50 mm < t < 0.70 mm", 2.0),
+        ("0.35 mm < t < 0.50 mm", 4.0),
+        ("t < 0.35 mm", 7.0),
+    ]
+    for grade in table_grades:
+        mechanical = grades.get(grade, {}).get("기계적 특성", {})
+        yield_requirement = mechanical.get("YP (Proof/Yield strength)")
+        if has_yield_note and yield_requirement:
+            _add_note(yield_requirement, "a", yield_meaning)
+            yield_requirement["interpretation"] = {
+                "yield_point_not_pronounced": "Rp0.2 (0.2% proof strength)",
+                "yield_point_pronounced": "ReL (lower yield point)",
+            }
+        elongation = mechanical.get("EL (Elongation)")
+        if not has_elongation_note or not elongation or elongation.get("min") is None:
+            continue
+        _add_note(elongation, "b", elongation_meaning)
+        base_min = float(elongation["min"])
+        elongation["conditions"] = [
+            {
+                "condition": condition,
+                "min": base_min - reduction,
+                "max": elongation.get("max"),
+                "raw": f"{base_min - reduction:g}~",
+                "adjustment": f"-{reduction:g}",
+                "footnote": "b",
+            }
+            for condition, reduction in thickness_rules
+        ]
 
 
 def _chemical_name(value: str) -> str:
@@ -148,16 +198,19 @@ def _extract_pdf_tables(raw: bytes) -> dict:
                             property_map.append((index, "n90 (Strain hardening)", "min"))
                         elif "bake" in label and "hardening" in label:
                             property_map.append((index, "BH2 (Bake hardening)", "min"))
+                    table_grades = set()
                     for row in table:
                         grade = _grade_name(row[0] if row else "")
                         if not grade:
                             continue
+                        table_grades.add(grade)
                         for index, prop, limit in property_map:
                             if index >= len(row) or not row[index]:
                                 continue
                             requirement = _numeric_requirement(row[index], limit)
                             if requirement:
                                 _merge_property(grades, grade, "기계적 특성", prop, requirement, page_no, row)
+                    _apply_mechanical_footnotes(grades, table_grades, page.extract_text() or "")
     return grades
 
 

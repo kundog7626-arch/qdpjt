@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from datetime import datetime
 
 import pandas as pd
@@ -8,20 +9,54 @@ from utils.db import connect, execute, rows
 from utils.excel_parser import parse_spec_codes
 
 
-def flatten_json(data, parent_key=""):
+def flatten_json(data, parent_key="", token_path=()):
     """Convert nested JSON into readable dotted Key / Value rows."""
     flattened = []
     if isinstance(data, dict):
         for key, value in data.items():
-            path = f"{parent_key}.{key}" if parent_key else str(key)
-            flattened.extend(flatten_json(value, path))
+            display_path = f"{parent_key}.{key}" if parent_key else str(key)
+            flattened.extend(flatten_json(value, display_path, (*token_path, key)))
     elif isinstance(data, list):
         for index, value in enumerate(data):
-            path = f"{parent_key}[{index}]"
-            flattened.extend(flatten_json(value, path))
+            display_path = f"{parent_key}[{index}]"
+            flattened.extend(flatten_json(value, display_path, (*token_path, index)))
     else:
-        flattened.append({"Key": parent_key or "(root)", "Value": data})
+        flattened.append({"Key": parent_key or "(root)", "Value": data, "_path": token_path})
     return flattened
+
+
+def _coerce_edited_value(value, original):
+    if value == original:
+        return original
+    if original is None:
+        try:
+            return json.loads(str(value))
+        except (json.JSONDecodeError, TypeError):
+            return value
+    if isinstance(original, bool):
+        return str(value).strip().lower() in {"true", "1", "yes", "y"}
+    if isinstance(original, int) and not isinstance(original, bool):
+        return int(float(value))
+    if isinstance(original, float):
+        return float(value)
+    return str(value)
+
+
+def _value_at_path(data, path):
+    current = data
+    for token in path:
+        current = current[token]
+    return current
+
+
+def _set_value_at_path(data, path, value):
+    if not path:
+        return value
+    current = data
+    for token in path[:-1]:
+        current = current[token]
+    current[path[-1]] = value
+    return data
 
 
 with st.container(horizontal=True, vertical_alignment="center"):
@@ -61,6 +96,7 @@ if not view.empty:
                 property_data = json.loads(raw_properties)
                 property_rows = flatten_json(property_data)
             except json.JSONDecodeError:
+                property_data = {}
                 property_rows = [{"Key": "JSON 오류", "Value": "저장된 JSON 형식을 확인해주세요."}]
             with st.form(f"edit_code_{item['id']}"):
                 c1, c2 = st.columns(2)
@@ -69,33 +105,41 @@ if not view.empty:
                 code = c1.text_input("규격약호", item["code"])
                 agency_v = c2.text_input("규격기관", item["agency"])
                 name = st.text_input("규격명", item["standard_name"])
-                json_col, table_col = st.columns(2)
-                with json_col:
-                    props = st.text_area("요구특성 JSON", raw_properties, height=360)
-                with table_col:
-                    st.markdown("**JSON Key / Value**")
-                    if property_rows:
-                        st.dataframe(
-                            pd.DataFrame(property_rows),
-                            hide_index=True,
-                            height=360,
-                            column_config={
-                                "Key": st.column_config.TextColumn("Key", width="large"),
-                                "Value": st.column_config.TextColumn("Value", width="medium"),
-                            },
-                        )
-                    else:
-                        st.caption("표시할 JSON 값이 없습니다.")
-                    st.caption("현재 저장된 JSON을 펼쳐서 표시합니다.")
+                st.markdown("**JSON Key / Value**")
+                edited_properties = None
+                if property_rows and property_data:
+                    display_rows = pd.DataFrame(property_rows)[["Key", "Value"]]
+                    edited_properties = st.data_editor(
+                        display_rows,
+                        hide_index=True,
+                        height=360,
+                        disabled=["Key"],
+                        key=f"property_values_{item['id']}",
+                        column_config={
+                            "Key": st.column_config.TextColumn("Key", width="large"),
+                            "Value": st.column_config.TextColumn("Value", width="medium"),
+                        },
+                    )
+                elif property_data:
+                    st.caption("표시할 JSON 값이 없습니다.")
+                else:
+                    st.caption("저장된 요구특성 값이 없습니다.")
                 if st.form_submit_button("변경사항 저장", type="primary", icon=":material/save:"):
                     try:
-                        json.loads(props)
+                        updated_properties = deepcopy(property_data)
+                        if edited_properties is not None:
+                            for index, edited_row in edited_properties.iterrows():
+                                token_path = property_rows[index]["_path"]
+                                original = _value_at_path(property_data, token_path)
+                                updated_value = _coerce_edited_value(edited_row["Value"], original)
+                                updated_properties = _set_value_at_path(updated_properties, token_path, updated_value)
+                        props = json.dumps(updated_properties, ensure_ascii=False)
                         execute("UPDATE spec_codes SET product_type=?,inspection_name=?,code=?,standard_name=?,agency=?,properties_json=?,updated_at=? WHERE id=?",
                                 (product, inspection, code, name, agency_v, props, datetime.now().isoformat(timespec="seconds"), item["id"]))
                         st.success("저장했습니다.")
                         st.rerun()
-                    except json.JSONDecodeError:
-                        st.error("요구특성은 올바른 JSON이어야 합니다.")
+                    except (TypeError, ValueError, KeyError, IndexError) as exc:
+                        st.error(f"Value 저장 실패: {exc}")
         edit_dialog()
 else:
     st.info("검색 결과가 없습니다.")

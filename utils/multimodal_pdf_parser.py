@@ -150,6 +150,10 @@ def _merge_vision(analysis: dict, page_results: list[tuple[int, dict]]) -> None:
                 for name, value in _property_items(found.get(source_key)):
                     requirement = _requirement(value)
                     if requirement:
+                        existing = target.setdefault(target_key, {}).get(name, {})
+                        for metadata_key in ("notes", "conditions", "interpretation"):
+                            if metadata_key in existing:
+                                requirement[metadata_key] = existing[metadata_key]
                         target.setdefault(target_key, {})[name] = requirement
             evidence = {"page": page_no, "text": "Multimodal image-table extraction"}
             if evidence not in target.setdefault(EVIDENCE_KEY, []):
