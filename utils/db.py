@@ -10,6 +10,43 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "quality_design.db"
 
+# Foreign standards live behind KSSN's global search, one subcategory per publisher.
+# KSSN has no standalone 'EN' category — European standards are sold only as national
+# adoptions, so the EN system is collected through DIN EN and filtered on that prefix.
+_KSSN_GLOBAL = (
+    "https://www.kssn.net/front/search/list.do"
+    "?globalYn=Y&callLoc=Y&category=TOTAL&searchSubcategory="
+)
+
+# Steel-product monitoring criteria seeded for each standard system.
+# ICS 77.140 is iron/steel products, 77.040 is testing of metals.
+STEEL_CRAWL_DEFAULTS = {
+    "KS": {
+        "keywords": "강판, 강대, 냉연, 열연, 용융아연도금, 표면처리 강판",
+        "ics_codes": "77.140.50, 77.140.10, 77.140.20, 77.140.65, 77.140.70",
+        "class_symbols": "KS D",
+        "standard_status": "표준",
+        "include_test_standards": 1,
+        "source_url": "https://www.kssn.net/ks/cate.do",
+    },
+    "JIS": {
+        "keywords": "steel, sheet, strip, cold-rolled, hot-dip galvanized",
+        "ics_codes": "77.140.50, 77.140.10, 77.140.20, 77.140.70",
+        "class_symbols": "JIS G",
+        "standard_status": "표준",
+        "include_test_standards": 1,
+        "source_url": _KSSN_GLOBAL + "JIS",
+    },
+    "EN": {
+        "keywords": "steel, sheet, strip, coated",
+        "ics_codes": "77.140.50, 77.140.10, 77.140.30, 77.140.65",
+        "class_symbols": "DIN EN",
+        "standard_status": "표준",
+        "include_test_standards": 1,
+        "source_url": _KSSN_GLOBAL + "DIN",
+    },
+}
+
 
 @contextmanager
 def connect():
@@ -54,6 +91,9 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS crawl_rules (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               country TEXT NOT NULL UNIQUE, keywords TEXT DEFAULT '', conditions TEXT DEFAULT '',
+              source_url TEXT DEFAULT '',
+              ics_codes TEXT DEFAULT '', class_symbols TEXT DEFAULT '',
+              standard_status TEXT DEFAULT '', include_test_standards INTEGER NOT NULL DEFAULT 1,
               enabled INTEGER NOT NULL DEFAULT 1, schedule_time TEXT DEFAULT '07:00',
               last_run TEXT DEFAULT '', last_result TEXT DEFAULT ''
             );
@@ -112,11 +152,41 @@ def init_db() -> None:
             con.execute("ALTER TABLE spec_codes ADD COLUMN review_status TEXT NOT NULL DEFAULT '검토필요'")
         if "comparison_json" not in existing:
             con.execute("ALTER TABLE spec_codes ADD COLUMN comparison_json TEXT NOT NULL DEFAULT '{}'")
-        now = datetime.now().isoformat(timespec="seconds")
-        for country, keywords in [("KS", "강재, 냉연, 열연"), ("JIS", "steel, sheet"), ("EN", "steel, sheet, strip")]:
+        crawl_rule_columns = {row[1] for row in con.execute("PRAGMA table_info(crawl_rules)").fetchall()}
+        for column, ddl in (
+            ("source_url", "TEXT DEFAULT ''"),
+            ("ics_codes", "TEXT DEFAULT ''"),
+            ("class_symbols", "TEXT DEFAULT ''"),
+            ("standard_status", "TEXT DEFAULT ''"),
+            ("include_test_standards", "INTEGER NOT NULL DEFAULT 1"),
+        ):
+            if column not in crawl_rule_columns:
+                con.execute(f"ALTER TABLE crawl_rules ADD COLUMN {column} {ddl}")
+        # One-time repair: an earlier seed used status words KSSN never emits
+        # (its 표준상태 column is 표준/구판/폐지), which filtered out every result.
+        con.execute(
+            """UPDATE crawl_rules SET standard_status='표준'
+               WHERE standard_status IN ('제정, 개정, 확인','현행, 개정','Current, Revised')"""
+        )
+        for country, defaults in STEEL_CRAWL_DEFAULTS.items():
             con.execute(
-                "INSERT OR IGNORE INTO crawl_rules(country,keywords,conditions) VALUES(?,?,?)",
-                (country, keywords, "금속/강재"),
+                """INSERT OR IGNORE INTO crawl_rules(
+                     country,keywords,ics_codes,class_symbols,standard_status,
+                     include_test_standards,source_url
+                   ) VALUES(?,?,?,?,?,?,?)""",
+                (country, defaults["keywords"], defaults["ics_codes"], defaults["class_symbols"],
+                 defaults["standard_status"], defaults["include_test_standards"], defaults["source_url"]),
+            )
+            # Backfill only blank criteria so an operator's own edits survive upgrades.
+            con.execute(
+                """UPDATE crawl_rules SET
+                     ics_codes=CASE WHEN COALESCE(ics_codes,'')='' THEN ? ELSE ics_codes END,
+                     class_symbols=CASE WHEN COALESCE(class_symbols,'')='' THEN ? ELSE class_symbols END,
+                     standard_status=CASE WHEN COALESCE(standard_status,'')='' THEN ? ELSE standard_status END,
+                     source_url=CASE WHEN COALESCE(source_url,'')='' THEN ? ELSE source_url END
+                   WHERE country=?""",
+                (defaults["ics_codes"], defaults["class_symbols"], defaults["standard_status"],
+                 defaults["source_url"], country),
             )
 
 
@@ -143,6 +213,31 @@ def replace_steel_terms(records: list[tuple], source_file: str) -> int:
             [(*record, source_file, now) for record in records],
         )
     return len(records)
+
+
+def replace_standards(country: str, items: list[dict]) -> tuple[int, int]:
+    """Replace one system's collected standards with a fresh crawl result.
+
+    Rows carrying review work — an attached PDF or a completed review — are kept, so a
+    re-crawl can never silently discard what a reviewer already did. Everything else is
+    cleared first, which is what drops entries that no longer match the current criteria.
+
+    Returns (removed, protected).
+    """
+    with connect() as con:
+        protected = con.execute(
+            """SELECT COUNT(*) FROM standards
+               WHERE country=? AND (COALESCE(pdf_name,'')<>'' OR status='검토 완료')""",
+            (country,),
+        ).fetchone()[0]
+        removed = con.execute(
+            """DELETE FROM standards
+               WHERE country=? AND COALESCE(pdf_name,'')='' AND status<>'검토 완료'""",
+            (country,),
+        ).rowcount
+    for item in items:
+        upsert_standard(item)
+    return removed, protected
 
 
 def upsert_standard(item: dict) -> int:

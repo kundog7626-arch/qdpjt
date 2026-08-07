@@ -10,6 +10,27 @@ from utils.excel_parser import flatten_requirements, parse_design_workbook
 from utils.llm_term_mapping import resolve_llm_equivalences
 from utils.validation import compare_requirements
 
+# 불일치 is red; anything still needing a decision (확인필요/누락) is yellow.
+VALIDATION_COLORS = {
+    "불일치": "#E5484D",
+    "확인필요": "#F0B429",
+    "누락": "#F0B429",
+}
+_EMPHASIZED_COLUMNS = {"결과", "판정", "result", "설계값", "기준값", "판정근거"}
+
+
+def highlight_validation_row(row):
+    """Colour the verdict and the values it was derived from; leave 일치 rows plain."""
+    verdict = next((row.get(name) for name in ("결과", "판정", "result") if row.get(name)), "")
+    color = VALIDATION_COLORS.get(verdict)
+    if not color:
+        return [""] * len(row)
+    return [
+        f"color: {color}; font-weight: 700" if column in _EMPHASIZED_COLUMNS else ""
+        for column in row.index
+    ]
+
+
 st.header("설계검증")
 uploaded = st.file_uploader(
     "설계결과 엑셀 업로드",
@@ -72,8 +93,13 @@ if uploaded:
                 st.metric("일치", int((frame["결과"] == "일치").sum()), border=True)
                 st.metric("불일치", failures, border=True)
                 st.metric("확인필요", missing, border=True)
-            display_frame = frame.drop(columns=["항목", "결과", "용어 매칭", "매칭 방식"], errors="ignore")
-            st.dataframe(display_frame, hide_index=True)
+            # 결과 stays in the table now: it is the column the colour is applied to.
+            display_frame = frame.drop(columns=["항목", "용어 매칭", "매칭 방식"], errors="ignore")
+            st.dataframe(
+                display_frame.style.apply(highlight_validation_row, axis=1),
+                hide_index=True,
+                column_config={"결과": st.column_config.TextColumn("결과", pinned=True)},
+            )
             if llm_resolution.get("matches"):
                 with st.expander("LLM이 명확한 동일 용어로 확인한 항목"):
                     llm_frame = pd.DataFrame(llm_resolution["matches"])[[
@@ -103,4 +129,9 @@ else:
     history = rows("SELECT * FROM validation_runs ORDER BY created_at DESC LIMIT 20")
     if history:
         st.subheader("최근 검증 이력")
-        st.dataframe(pd.DataFrame(history)[["file_name", "spec_code", "result", "created_at"]], hide_index=True)
+        history_frame = pd.DataFrame(history)[["file_name", "spec_code", "result", "created_at"]]
+        history_frame.columns = ["파일명", "규격약호", "판정", "검증일시"]
+        st.dataframe(
+            history_frame.style.apply(highlight_validation_row, axis=1),
+            hide_index=True,
+        )

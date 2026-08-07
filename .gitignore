@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 .streamlit/secrets.toml
+.claude/settings.local.json
 __pycache__/
 *.pyc
 data/

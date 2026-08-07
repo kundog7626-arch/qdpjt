@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from utils.db import connect, execute, rows
-from utils.excel_parser import parse_spec_codes
+from utils.excel_parser import parse_range, parse_spec_codes
 
 
 def flatten_json(data, parent_key="", token_path=()):
@@ -23,6 +23,21 @@ def flatten_json(data, parent_key="", token_path=()):
     else:
         flattened.append({"Key": parent_key or "(root)", "Value": data, "_path": token_path})
     return flattened
+
+
+def json_rows_for_display(data):
+    """Hide range helper fields and show raw values under their parent key."""
+    display_rows = []
+    for row in flatten_json(data):
+        token_path = row.get("_path", ())
+        last_token = token_path[-1] if token_path else None
+        if last_token in {"min", "max"}:
+            continue
+        display_key = row["Key"]
+        if last_token == "raw":
+            display_key = display_key.rsplit(".", 1)[0] if "." in display_key else ""
+        display_rows.append({**row, "Key": display_key})
+    return display_rows
 
 
 def _coerce_edited_value(value, original):
@@ -56,6 +71,14 @@ def _set_value_at_path(data, path, value):
     for token in path[:-1]:
         current = current[token]
     current[path[-1]] = value
+    if path[-1] == "raw" and isinstance(current, dict):
+        # The displayed Value is the 'raw' text, but 설계검증 compares on min/max/value.
+        # Without re-parsing, tightening '0~0.18' to '0~0.12' would still pass as 일치.
+        reparsed = parse_range(str(value))
+        if reparsed:
+            for bound in ("min", "max", "value"):
+                current.pop(bound, None)
+            current.update(reparsed)
     return data
 
 
@@ -77,11 +100,44 @@ with st.container(horizontal=True, vertical_alignment="center"):
             except Exception as exc:
                 st.error(str(exc))
 
-query = st.text_input("검색", placeholder="규격약호, 규격명, 기관 검색", icon=":material/search:")
-agency = st.pills("규격기관", ["전체"] + [r["agency"] for r in rows("SELECT DISTINCT agency FROM spec_codes WHERE agency<>'' ORDER BY agency")], default="전체")
 data = rows("SELECT sc.*,s.standard_no,s.revision FROM spec_codes sc LEFT JOIN standards s ON s.id=sc.standard_id ORDER BY sc.code")
-filtered = [r for r in data if (agency == "전체" or r["agency"] == agency) and
-            (not query or query.lower() in (r["code"] + r["standard_name"] + r["agency"]).lower())]
+
+
+def _filter_options(field: str) -> list[str]:
+    values = sorted({str(item.get(field) or "").strip() for item in data if str(item.get(field) or "").strip()})
+    return ["전체", *values]
+
+
+with st.container(border=True):
+    st.caption("검색 조건")
+    filter_row = st.columns(4)
+    product_filter = filter_row[0].selectbox("품종", _filter_options("product_type"), key="spec_filter_product")
+    name_filter = filter_row[1].selectbox("품명", _filter_options("inspection_name"), key="spec_filter_name")
+    agency_filter = filter_row[2].selectbox("기관", _filter_options("agency"), key="spec_filter_agency")
+    status_filter = filter_row[3].selectbox("검토상태", _filter_options("review_status"), key="spec_filter_status")
+
+    text_row = st.columns(4)
+    code_query = text_row[0].text_input("규격약호", placeholder="예: D3501", key="spec_filter_code")
+    standard_name_query = text_row[1].text_input("규격명", placeholder="예: 냉연강판", key="spec_filter_standard_name")
+    standard_no_query = text_row[2].text_input("연결 국가규격", placeholder="예: EN 10346", key="spec_filter_standard_no")
+    revision_query = text_row[3].text_input("개정", placeholder="예: 2024", key="spec_filter_revision")
+
+
+def _contains(item: dict, field: str, query_value: str) -> bool:
+    return not query_value.strip() or query_value.casefold().strip() in str(item.get(field) or "").casefold()
+
+
+filtered = [
+    item for item in data
+    if (product_filter == "전체" or item.get("product_type") == product_filter)
+    and (name_filter == "전체" or item.get("inspection_name") == name_filter)
+    and (agency_filter == "전체" or item.get("agency") == agency_filter)
+    and (status_filter == "전체" or item.get("review_status") == status_filter)
+    and _contains(item, "code", code_query)
+    and _contains(item, "standard_name", standard_name_query)
+    and _contains(item, "standard_no", standard_no_query)
+    and _contains(item, "revision", revision_query)
+]
 st.caption(f"{len(filtered):,} / {len(data):,}건")
 view = pd.DataFrame(filtered)[["product_type", "inspection_name", "code", "standard_name", "agency", "standard_no", "revision", "review_status"]] if filtered else pd.DataFrame()
 if not view.empty:
@@ -94,7 +150,7 @@ if not view.empty:
             raw_properties = item["properties_json"] or "{}"
             try:
                 property_data = json.loads(raw_properties)
-                property_rows = flatten_json(property_data)
+                property_rows = json_rows_for_display(property_data)
             except json.JSONDecodeError:
                 property_data = {}
                 property_rows = [{"Key": "JSON 오류", "Value": "저장된 JSON 형식을 확인해주세요."}]
@@ -105,7 +161,7 @@ if not view.empty:
                 code = c1.text_input("규격약호", item["code"])
                 agency_v = c2.text_input("규격기관", item["agency"])
                 name = st.text_input("규격명", item["standard_name"])
-                st.markdown("**JSON Key / Value**")
+                st.markdown("**설계기준**")
                 edited_properties = None
                 if property_rows and property_data:
                     display_rows = pd.DataFrame(property_rows)[["Key", "Value"]]
